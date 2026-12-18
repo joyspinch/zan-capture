@@ -1,0 +1,7 @@
+{
+  "capture_core": {
+    "arc": true,
+    "out": "tests/conformance/capture_core.out",
+    "src": "tests/conformance/capture_core.zan"
+  }
+}
