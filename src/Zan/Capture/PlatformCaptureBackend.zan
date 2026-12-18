@@ -47,7 +47,7 @@ public class PlatformCaptureBackend : ICaptureBackend {
                     list.Add(new CaptureDeviceInfo(files[i], "V4L2 Camera " + files[i], CaptureDeviceKind.Camera, list.Count == 1));
                 }
             }
-        } catch { }
+        } catch { /* best-effort: ignore optional file/probe read failure */ }
 #elif WINDOWS
         int w = 0;
         int h = 0;
