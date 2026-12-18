@@ -4,8 +4,9 @@ using System.Threading;
 namespace Zan.Capture;
 
 // 音视频与屏幕采集高级会话入口。
+[ThreadSafe]
 public class CaptureSession {
-    private ICaptureBackend backend;
+    private readonly ICaptureBackend backend;
 
     public CaptureSession(ICaptureBackend backend = null) {
         this.backend = backend != null ? backend : new PlatformCaptureBackend();
