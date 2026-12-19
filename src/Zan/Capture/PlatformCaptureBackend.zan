@@ -11,7 +11,7 @@ public class PlatformCaptureBackend : ICaptureBackend {
     public string BackendName() {
 #if MACOS
         return "macOS.CoreGraphics.AVFoundation";
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         return "Linux.V4L2.ALSA";
 #elif WINDOWS
         return "Windows.MediaFoundation.GDI";
@@ -38,7 +38,7 @@ public class PlatformCaptureBackend : ICaptureBackend {
         }
         string screenName = (w > 0 && h > 0) ? ("Main Display (" + w.ToString() + "x" + h.ToString() + ")") : "Main Display";
         list.Add(new CaptureDeviceInfo("screen:main", screenName, CaptureDeviceKind.Screen, true));
-#elif LINUX
+#elif LINUX && !ANDROID && !OHOS
         list.Add(new CaptureDeviceInfo("screen:0", "Primary Screen", CaptureDeviceKind.Screen, true));
         try {
             List<string> files = Directory.GetFiles("/dev");
