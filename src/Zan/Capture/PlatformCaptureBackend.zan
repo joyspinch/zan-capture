@@ -310,6 +310,13 @@ public class PlatformCaptureBackend : ICaptureBackend {
         }
     }
 
+    private struct MacCgRect {
+        public double X;
+        public double Y;
+        public double W;
+        public double H;
+    }
+
     private static VideoFrame MacDecodeCgImage(nint cg, nint cgImg) {
         nint fnW = Interop.Symbol(cg, "CGImageGetWidth");
         nint fnH = Interop.Symbol(cg, "CGImageGetHeight");
@@ -335,13 +342,13 @@ public class PlatformCaptureBackend : ICaptureBackend {
             // kCGImageAlphaPremultipliedLast(1) | kCGBitmapByteOrder32Big(16384) = 16385 -> RGBA8
             ctx = NativeMemory.InvokeWithCC<nint>("c", fnCtx, (nint)rgba, (long)w, (long)h, 8L, (long)(w * 4), cs, 16385);
             if (ctx == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
-            // CGRect = 4 doubles (HFA on arm64: d0..d3; on x86_64 SysV >16B struct goes on stack, use DrawImage only on arm64 or safe size)
-            #if ARM64
-            NativeMemory.InvokeWithCC<int>("c", fnDraw, ctx, 0.0, 0.0, (double)w, (double)h, cgImg);
+            MacCgRect rect = new MacCgRect();
+            rect.X = 0.0;
+            rect.Y = 0.0;
+            rect.W = (double)w;
+            rect.H = (double)h;
+            NativeMemory.InvokeWithCC<int>("c", fnDraw, ctx, rect, cgImg);
             return new VideoFrame(w, h, PixelFormat.Rgba8, rgba);
-            #else
-            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
-            #endif
         } finally {
             if (ctx != (nint)0 && fnCtxRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCtxRel, ctx); }
             if (fnCsRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCsRel, cs); }
