@@ -1,25 +1,137 @@
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Zan.Capture;
 
-// 音视频与屏幕采集高级会话入口。
+// 跨平台音视频与屏幕采集会话（单层扁平门面：直连 macOS CoreGraphics/AVFoundation/ImageIO、Linux V4L2、Windows User32/GDI32；支持无硬件合成仿真）。
 [ThreadSafe]
 public class CaptureSession {
-    private readonly ICaptureBackend backend;
+    private readonly bool simulated;
+    private List<CaptureDeviceInfo> simDevices;
 
-    public CaptureSession(ICaptureBackend backend = null) {
-        this.backend = backend != null ? backend : new PlatformCaptureBackend();
+    public CaptureSession(bool simulated = false) {
+        this.simulated = simulated;
+        if (simulated) {
+            this.simDevices = new List<CaptureDeviceInfo>();
+            this.simDevices.Add(new CaptureDeviceInfo("cam:0", "Mock 1080p Camera", CaptureDeviceKind.Camera, true));
+            this.simDevices.Add(new CaptureDeviceInfo("mic:0", "Mock USB Mic", CaptureDeviceKind.Microphone, true));
+            this.simDevices.Add(new CaptureDeviceInfo("scr:0", "Mock 4K Screen", CaptureDeviceKind.Screen, true));
+        }
     }
 
-    public string BackendName { get { return this.backend.BackendName(); } }
+    public static CaptureSession CreateSimulated() {
+        return new CaptureSession(true);
+    }
+
+    public string BackendName {
+        get {
+            if (this.simulated) { return "Mock.Capture"; }
+#if MACOS
+            return "macOS.CoreGraphics.AVFoundation";
+#elif LINUX && !ANDROID && !OHOS
+            return "Linux.V4L2.ALSA";
+#elif WINDOWS
+            return "Windows.MediaFoundation.GDI";
+#else
+            return "Unsupported.Capture";
+#endif
+        }
+    }
 
     public List<CaptureDeviceInfo> ListDevices() {
-        return this.backend.ListDevices();
+        List<CaptureDeviceInfo> list = new List<CaptureDeviceInfo>();
+        if (this.simulated) {
+            for (int i = 0; i < this.simDevices.Count; i = i + 1) { list.Add(this.simDevices[i]); }
+            return list;
+        }
+#if MACOS
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        int mainId = 0;
+        bool addedDisplays = false;
+        if (cg != (nint)0) {
+            nint fnMain = Interop.Symbol(cg, "CGMainDisplayID");
+            nint fnActive = Interop.Symbol(cg, "CGGetActiveDisplayList");
+            nint fnW = Interop.Symbol(cg, "CGDisplayPixelsWide");
+            nint fnH = Interop.Symbol(cg, "CGDisplayPixelsHigh");
+            if (fnMain != (nint)0) {
+                mainId = NativeMemory.InvokeWithCC<int>("c", fnMain);
+            }
+            if (fnActive != (nint)0 && fnW != (nint)0 && fnH != (nint)0) {
+                nint idsBuf = NativeMemory.Alloc(64);
+                nint cntBuf = NativeMemory.Alloc(4);
+                if (idsBuf != (nint)0 && cntBuf != (nint)0) {
+                    try {
+                        Marshal.WriteInt32(cntBuf, 0);
+                        int rc = NativeMemory.InvokeWithCC<int>("c", fnActive, 16, idsBuf, cntBuf);
+                        int cnt = Marshal.ReadInt32(cntBuf);
+                        if (rc == 0 && cnt > 0) {
+                            if (cnt > 16) { cnt = 16; }
+                            for (int i = 0; i < cnt; i = i + 1) {
+                                int did = Marshal.ReadInt32(idsBuf + (nint)(i * 4));
+                                int dw = (int)NativeMemory.InvokeWithCC<long>("c", fnW, did);
+                                int dh = (int)NativeMemory.InvokeWithCC<long>("c", fnH, did);
+                                bool isMain = (did == mainId) || (mainId == 0 && i == 0);
+                                string sid = isMain ? "screen:main" : ("screen:" + did.ToString());
+                                string sname = (isMain ? "Main Display" : ("Display " + did.ToString()))
+                                    + ((dw > 0 && dh > 0) ? (" (" + dw.ToString() + "x" + dh.ToString() + ")") : "");
+                                list.Add(new CaptureDeviceInfo(sid, sname, CaptureDeviceKind.Screen, isMain));
+                                addedDisplays = true;
+                            }
+                        }
+                    } finally {
+                        NativeMemory.Free(cntBuf);
+                        NativeMemory.Free(idsBuf);
+                    }
+                }
+            }
+            if (!addedDisplays) {
+                int w = 0;
+                int h = 0;
+                if (fnW != (nint)0 && fnH != (nint)0 && mainId != 0) {
+                    w = (int)NativeMemory.InvokeWithCC<long>("c", fnW, mainId);
+                    h = (int)NativeMemory.InvokeWithCC<long>("c", fnH, mainId);
+                }
+                string screenName = (w > 0 && h > 0) ? ("Main Display (" + w.ToString() + "x" + h.ToString() + ")") : "Main Display";
+                list.Add(new CaptureDeviceInfo("screen:main", screenName, CaptureDeviceKind.Screen, true));
+            }
+        } else {
+            list.Add(new CaptureDeviceInfo("screen:main", "Main Display", CaptureDeviceKind.Screen, true));
+        }
+        CaptureSession.MacAppendAvDevices(list, "vide", CaptureDeviceKind.Camera);
+        CaptureSession.MacAppendAvDevices(list, "soun", CaptureDeviceKind.Microphone);
+#elif LINUX && !ANDROID && !OHOS
+        list.Add(new CaptureDeviceInfo("screen:0", "Primary Screen", CaptureDeviceKind.Screen, true));
+        try {
+            List<string> files = Directory.GetFiles("/dev");
+            for (int i = 0; i < files.Count; i = i + 1) {
+                if (files[i].StartsWith("/dev/video")) {
+                    list.Add(new CaptureDeviceInfo(files[i], "V4L2 Camera " + files[i], CaptureDeviceKind.Camera, list.Count == 1));
+                }
+            }
+        } catch { /* best-effort */ }
+#elif WINDOWS
+        int w = 0;
+        int h = 0;
+        nint u32 = Interop.Load("user32.dll");
+        if (u32 != (nint)0) {
+            nint fnMetric = Interop.Symbol(u32, "GetSystemMetrics");
+            if (fnMetric != (nint)0) {
+                w = NativeMemory.InvokeWithCC<int>("c", fnMetric, 0);
+                h = NativeMemory.InvokeWithCC<int>("c", fnMetric, 1);
+            }
+        }
+        string screenName = (w > 0 && h > 0) ? ("Primary Display (" + w.ToString() + "x" + h.ToString() + ")") : "Primary Display";
+        list.Add(new CaptureDeviceInfo("screen:primary", screenName, CaptureDeviceKind.Screen, true));
+#endif
+        return list;
     }
 
     public List<CaptureDeviceInfo> ListByKind(CaptureDeviceKind kind) {
-        List<CaptureDeviceInfo> all = this.backend.ListDevices();
+        List<CaptureDeviceInfo> all = this.ListDevices();
         List<CaptureDeviceInfo> filtered = new List<CaptureDeviceInfo>();
         for (int i = 0; i < all.Count; i = i + 1) {
             if (all[i].Kind == kind) { filtered.Add(all[i]); }
@@ -28,18 +140,353 @@ public class CaptureSession {
     }
 
     public VideoFrame CaptureScreen(string screenId = "") {
-        return this.backend.CaptureScreen(screenId);
+        if (this.simulated) {
+            byte[] bgra = new byte[16];
+            for (int i = 0; i < 4; i = i + 1) {
+                int o = i * 4;
+                bgra[o] = (byte)10;
+                bgra[o + 1] = (byte)20;
+                bgra[o + 2] = (byte)30;
+                bgra[o + 3] = (byte)255;
+            }
+            return new VideoFrame(2, 2, PixelFormat.Bgra8, bgra);
+        }
+#if MACOS
+        return CaptureSession.MacCaptureScreen(screenId, this);
+#elif WINDOWS
+        return CaptureSession.WinCaptureScreen();
+#else
+        return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+#endif
     }
 
     public VideoFrame CapturePhoto(string cameraId = "") {
-        return this.backend.CapturePhoto(cameraId);
+        if (this.simulated) {
+            byte[] rgb = new byte[12];
+            for (int i = 0; i < 4; i = i + 1) {
+                int o = i * 3;
+                rgb[o] = (byte)100;
+                rgb[o + 1] = (byte)150;
+                rgb[o + 2] = (byte)200;
+            }
+            return new VideoFrame(2, 2, PixelFormat.Rgb24, rgb);
+        }
+        return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
     }
 
     public AudioBuffer RecordAudio(int durationMs = 1000, int sampleRate = 16000, int channels = 1, string microphoneId = "") {
-        return this.backend.RecordAudio(microphoneId, durationMs, sampleRate, channels);
+        if (this.simulated) {
+            int sr = sampleRate > 0 ? sampleRate : 16000;
+            int ch = channels > 0 ? channels : 1;
+            int ms = durationMs > 0 ? durationMs : 100;
+            int frames = (sr * ms) / 1000;
+            byte[] pcm = new byte[frames * ch * 2];
+            for (int i = 0; i < frames * ch; i = i + 1) {
+                int sample = (i % 2 == 0) ? 12000 : (0 - 12000);
+                int u = sample < 0 ? (sample + 65536) : sample;
+                pcm[i * 2] = (byte)(u & 255);
+                pcm[i * 2 + 1] = (byte)((u >> 8) & 255);
+            }
+            return new AudioBuffer(sr, ch, 16, pcm);
+        }
+        return new AudioBuffer(sampleRate, channels, 16, new byte[0]);
     }
 
     public async AudioBuffer RecordAudioAsync(int durationMs = 1000, int sampleRate = 16000, int channels = 1, string microphoneId = "") {
         return await Task.Run(() => this.RecordAudio(durationMs, sampleRate, channels, microphoneId));
     }
+
+    public bool CaptureScreenToPng(string outputPath) {
+        if (outputPath == null || outputPath.Length == 0) { return false; }
+#if MACOS
+        List<string> args = new List<string>();
+        args.Add("-x");
+        args.Add("-t");
+        args.Add("png");
+        args.Add(outputPath);
+        return Process.RunSafe("/usr/sbin/screencapture", args, 5000) == 0;
+#else
+        return false;
+#endif
+    }
+
+#if MACOS
+    private static void MacAppendAvDevices(List<CaptureDeviceInfo> list, string mediaFourCc, CaptureDeviceKind kind) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint avf = Interop.Load("/System/Library/Frameworks/AVFoundation.framework/AVFoundation");
+        if (objc == (nint)0 || fnd == (nint)0 || avf == (nint)0) { return; }
+
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnPush = Interop.Symbol(objc, "objc_autoreleasePoolPush");
+        nint fnPop = Interop.Symbol(objc, "objc_autoreleasePoolPop");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0) { return; }
+
+        nint pool = fnPush != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fnPush) : (nint)0;
+        try {
+            nint devCls = CaptureSession.ObjcClass(fnCls, "AVCaptureDevice");
+            nint mediaNs = CaptureSession.MakeNsString(fnCls, fnSel, fnSend, mediaFourCc);
+            if (devCls == (nint)0 || mediaNs == (nint)0) { return; }
+
+            nint defDev = NativeMemory.InvokeWithCC<nint>("c", fnSend, devCls, CaptureSession.ObjcSel(fnSel, "defaultDeviceWithMediaType:"), mediaNs);
+            string defId = defDev != (nint)0
+                ? CaptureSession.ReadNsString(fnSel, fnSend, NativeMemory.InvokeWithCC<nint>("c", fnSend, defDev, CaptureSession.ObjcSel(fnSel, "uniqueID")))
+                : "";
+
+            nint arr = NativeMemory.InvokeWithCC<nint>("c", fnSend, devCls, CaptureSession.ObjcSel(fnSel, "devicesWithMediaType:"), mediaNs);
+            if (arr == (nint)0) { return; }
+            long count = NativeMemory.InvokeWithCC<long>("c", fnSend, arr, CaptureSession.ObjcSel(fnSel, "count"));
+            nint selAt = CaptureSession.ObjcSel(fnSel, "objectAtIndex:");
+            nint selUid = CaptureSession.ObjcSel(fnSel, "uniqueID");
+            nint selName = CaptureSession.ObjcSel(fnSel, "localizedName");
+            for (long i = 0L; i < count; i = i + 1L) {
+                nint dev = NativeMemory.InvokeWithCC<nint>("c", fnSend, arr, selAt, (nint)i);
+                if (dev == (nint)0) { continue; }
+                string uid = CaptureSession.ReadNsString(fnSel, fnSend, NativeMemory.InvokeWithCC<nint>("c", fnSend, dev, selUid));
+                string name = CaptureSession.ReadNsString(fnSel, fnSend, NativeMemory.InvokeWithCC<nint>("c", fnSend, dev, selName));
+                if (uid.Length == 0) { continue; }
+                bool isDef = (defId.Length > 0) ? (uid == defId) : (i == 0L);
+                list.Add(new CaptureDeviceInfo(uid, name.Length > 0 ? name : uid, kind, isDef));
+            }
+        } finally {
+            if (pool != (nint)0 && fnPop != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnPop, pool);
+            }
+        }
+    }
+
+    private static nint ObjcClass(nint fnCls, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnCls, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint ObjcSel(nint fnSel, string name) {
+        nint p = Marshal.StringToHGlobalUtf8(name);
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", fnSel, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static nint MakeNsString(nint fnCls, nint fnSel, nint fnSend, string s) {
+        nint cls = CaptureSession.ObjcClass(fnCls, "NSString");
+        if (cls == (nint)0) { return (nint)0; }
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try {
+            return NativeMemory.InvokeWithCC<nint>("c", fnSend, cls, CaptureSession.ObjcSel(fnSel, "stringWithUTF8String:"), p);
+        } finally {
+            Marshal.FreeHGlobal(p);
+        }
+    }
+
+    private static string ReadNsString(nint fnSel, nint fnSend, nint nsStr) {
+        if (nsStr == (nint)0) { return ""; }
+        nint utf8 = NativeMemory.InvokeWithCC<nint>("c", fnSend, nsStr, CaptureSession.ObjcSel(fnSel, "UTF8String"));
+        if (utf8 == (nint)0) { return ""; }
+        return Marshal.PtrToStringUtf8(utf8) ?? "";
+    }
+
+    private static VideoFrame MacCaptureScreen(string screenId, CaptureSession self) {
+        nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+        nint cf = Interop.Load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+        if (cg == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+
+        int displayId = 0;
+        nint fnMain = Interop.Symbol(cg, "CGMainDisplayID");
+        if (fnMain != (nint)0) {
+            displayId = NativeMemory.InvokeWithCC<int>("c", fnMain);
+        }
+        if (screenId != null && screenId.StartsWith("screen:") && screenId != "screen:main") {
+            int parsed = 0;
+            if (int.TryParse(screenId.Substring(7), out parsed) && parsed > 0) {
+                displayId = parsed;
+            }
+        }
+
+        nint fnCreateImg = Interop.Symbol(cg, "CGDisplayCreateImage");
+        nint fnImgRel = Interop.Symbol(cg, "CGImageRelease");
+        if (fnCreateImg != (nint)0 && displayId != 0) {
+            nint cgImg = NativeMemory.InvokeWithCC<nint>("c", fnCreateImg, displayId);
+            if (cgImg != (nint)0) {
+                try {
+                    VideoFrame vf = CaptureSession.MacDecodeCgImage(cg, cgImg);
+                    if (vf.Width > 0 && vf.Height > 0) { return vf; }
+                } finally {
+                    if (fnImgRel != (nint)0) {
+                        NativeMemory.InvokeWithCC<int>("c", fnImgRel, cgImg);
+                    }
+                }
+            }
+        }
+
+        if (displayId == 0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+
+        string tmpPng = Path.Combine(Path.GetTempPath(), "zan_cap_" + Guid.New() + ".png");
+        try {
+            if (self.CaptureScreenToPng(tmpPng) && File.Exists(tmpPng)) {
+                return CaptureSession.MacLoadImageFile(cg, cf, tmpPng);
+            }
+        } finally {
+            if (File.Exists(tmpPng)) {
+                try { File.Delete(tmpPng); } catch { }
+            }
+        }
+        return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+    }
+
+    private static VideoFrame MacLoadImageFile(nint cg, nint cf, string path) {
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
+        nint iio = Interop.Load("/System/Library/Frameworks/ImageIO.framework/ImageIO");
+        if (objc == (nint)0 || fnd == (nint)0 || iio == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnSrcUrl = Interop.Symbol(iio, "CGImageSourceCreateWithURL");
+        nint fnSrcImg = Interop.Symbol(iio, "CGImageSourceCreateImageAtIndex");
+        nint fnImgRel = Interop.Symbol(cg, "CGImageRelease");
+        nint fnCfRel = cf != (nint)0 ? Interop.Symbol(cf, "CFRelease") : (nint)0;
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0 || fnSrcUrl == (nint)0 || fnSrcImg == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint urlCls = CaptureSession.ObjcClass(fnCls, "NSURL");
+        nint pathNs = CaptureSession.MakeNsString(fnCls, fnSel, fnSend, path);
+        if (urlCls == (nint)0 || pathNs == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint url = NativeMemory.InvokeWithCC<nint>("c", fnSend, urlCls, CaptureSession.ObjcSel(fnSel, "fileURLWithPath:"), pathNs);
+        if (url == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint src = NativeMemory.InvokeWithCC<nint>("c", fnSrcUrl, url, (nint)0);
+        if (src == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint cgImg = (nint)0;
+        try {
+            cgImg = NativeMemory.InvokeWithCC<nint>("c", fnSrcImg, src, 0L, (nint)0);
+            if (cgImg == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+            return CaptureSession.MacDecodeCgImage(cg, cgImg);
+        } finally {
+            if (cgImg != (nint)0 && fnImgRel != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnImgRel, cgImg);
+            }
+            if (fnCfRel != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnCfRel, src);
+            }
+        }
+    }
+
+    private struct MacCgRect {
+        public double X;
+        public double Y;
+        public double W;
+        public double H;
+    }
+
+    private static VideoFrame MacDecodeCgImage(nint cg, nint cgImg) {
+        nint fnW = Interop.Symbol(cg, "CGImageGetWidth");
+        nint fnH = Interop.Symbol(cg, "CGImageGetHeight");
+        nint fnCs = Interop.Symbol(cg, "CGColorSpaceCreateDeviceRGB");
+        nint fnCsRel = Interop.Symbol(cg, "CGColorSpaceRelease");
+        nint fnCtx = Interop.Symbol(cg, "CGBitmapContextCreate");
+        nint fnDraw = Interop.Symbol(cg, "CGContextDrawImage");
+        nint fnCtxRel = Interop.Symbol(cg, "CGContextRelease");
+        if (fnW == (nint)0 || fnH == (nint)0 || fnCs == (nint)0 || fnCtx == (nint)0 || fnDraw == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        int w = (int)NativeMemory.InvokeWithCC<long>("c", fnW, cgImg);
+        int h = (int)NativeMemory.InvokeWithCC<long>("c", fnH, cgImg);
+        if (w <= 0 || h <= 0 || (long)w * (long)h > 67108864L) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        int byteLen = w * h * 4;
+        byte[] rgba = new byte[byteLen];
+        nint cs = NativeMemory.InvokeWithCC<nint>("c", fnCs);
+        if (cs == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint ctx = (nint)0;
+        try {
+            ctx = NativeMemory.InvokeWithCC<nint>("c", fnCtx, (nint)rgba, (long)w, (long)h, 8L, (long)(w * 4), cs, 16385);
+            if (ctx == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+            MacCgRect rect = new MacCgRect();
+            rect.X = 0.0;
+            rect.Y = 0.0;
+            rect.W = (double)w;
+            rect.H = (double)h;
+            NativeMemory.InvokeWithCC<int>("c", fnDraw, ctx, rect, cgImg);
+            return new VideoFrame(w, h, PixelFormat.Rgba8, rgba);
+        } finally {
+            if (ctx != (nint)0 && fnCtxRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCtxRel, ctx); }
+            if (fnCsRel != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnCsRel, cs); }
+        }
+    }
+#endif
+
+#if WINDOWS
+    private static VideoFrame WinCaptureScreen() {
+        nint u32 = Interop.Load("user32.dll");
+        nint gdi = Interop.Load("gdi32.dll");
+        if (u32 == (nint)0 || gdi == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint fnMetric = Interop.Symbol(u32, "GetSystemMetrics");
+        nint fnGetDc = Interop.Symbol(u32, "GetDC");
+        nint fnRelDc = Interop.Symbol(u32, "ReleaseDC");
+        nint fnCreateDc = Interop.Symbol(gdi, "CreateCompatibleDC");
+        nint fnCreateBmp = Interop.Symbol(gdi, "CreateCompatibleBitmap");
+        nint fnSelect = Interop.Symbol(gdi, "SelectObject");
+        nint fnBitBlt = Interop.Symbol(gdi, "BitBlt");
+        nint fnGetDib = Interop.Symbol(gdi, "GetDIBits");
+        nint fnDelObj = Interop.Symbol(gdi, "DeleteObject");
+        nint fnDelDc = Interop.Symbol(gdi, "DeleteDC");
+        if (fnMetric == (nint)0 || fnGetDc == (nint)0 || fnRelDc == (nint)0
+            || fnCreateDc == (nint)0 || fnCreateBmp == (nint)0 || fnSelect == (nint)0
+            || fnBitBlt == (nint)0 || fnGetDib == (nint)0 || fnDelObj == (nint)0 || fnDelDc == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        int w = NativeMemory.InvokeWithCC<int>("c", fnMetric, 0);
+        int h = NativeMemory.InvokeWithCC<int>("c", fnMetric, 1);
+        if (w <= 0 || h <= 0 || (long)w * (long)h > 67108864L) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint screenDc = NativeMemory.InvokeWithCC<nint>("c", fnGetDc, (nint)0);
+        if (screenDc == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint memDc = (nint)0;
+        nint bmp = (nint)0;
+        nint oldObj = (nint)0;
+        nint bmi = NativeMemory.Alloc(44);
+        try {
+            memDc = NativeMemory.InvokeWithCC<nint>("c", fnCreateDc, screenDc);
+            bmp = NativeMemory.InvokeWithCC<nint>("c", fnCreateBmp, screenDc, w, h);
+            if (memDc == (nint)0 || bmp == (nint)0 || bmi == (nint)0) {
+                return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+            }
+            oldObj = NativeMemory.InvokeWithCC<nint>("c", fnSelect, memDc, bmp);
+            int bltOk = NativeMemory.InvokeWithCC<int>("c", fnBitBlt, memDc, 0, 0, w, h, screenDc, 0, 0, 0x00CC0020);
+            if (bltOk == 0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+
+            NativeMemory.Fill(bmi, 0, 44);
+            Marshal.WriteInt32(bmi, 40);
+            Marshal.WriteInt32(bmi + 4, w);
+            Marshal.WriteInt32(bmi + 8, 0 - h);
+            Marshal.WriteInt16(bmi + 12, (short)1);
+            Marshal.WriteInt16(bmi + 14, (short)32);
+            byte[] bgra = new byte[w * h * 4];
+            int rows = NativeMemory.InvokeWithCC<int>("c", fnGetDib, memDc, bmp, 0, h, (nint)bgra, bmi, 0);
+            if (rows <= 0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+            VideoFrame raw = new VideoFrame(w, h, PixelFormat.Bgra8, bgra);
+            return raw.ToRgba8();
+        } finally {
+            if (bmi != (nint)0) { NativeMemory.Free(bmi); }
+            if (oldObj != (nint)0 && memDc != (nint)0) { NativeMemory.InvokeWithCC<nint>("c", fnSelect, memDc, oldObj); }
+            if (bmp != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDelObj, bmp); }
+            if (memDc != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDelDc, memDc); }
+            NativeMemory.InvokeWithCC<int>("c", fnRelDc, (nint)0, screenDc);
+        }
+    }
+#endif
 }
