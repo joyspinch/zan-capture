@@ -334,7 +334,7 @@ public class CaptureSession {
             }
         } finally {
             if (File.Exists(tmpPng)) {
-                try { File.Delete(tmpPng); } catch { }
+                try { File.Delete(tmpPng); } catch (Exception catchEx) { Console.ErrorWriteLine("[CaptureSession] " + catchEx.Message); }
             }
         }
         return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
