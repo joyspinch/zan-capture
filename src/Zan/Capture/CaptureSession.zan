@@ -15,8 +15,8 @@ public class CaptureSession {
 
     public CaptureSession(bool simulated = false) {
         this.simulated = simulated;
+        this.simDevices = new List<CaptureDeviceInfo>();
         if (simulated) {
-            this.simDevices = new List<CaptureDeviceInfo>();
             this.simDevices.Add(new CaptureDeviceInfo("cam:0", "Mock 1080p Camera", CaptureDeviceKind.Camera, true));
             this.simDevices.Add(new CaptureDeviceInfo("mic:0", "Mock USB Mic", CaptureDeviceKind.Microphone, true));
             this.simDevices.Add(new CaptureDeviceInfo("scr:0", "Mock 4K Screen", CaptureDeviceKind.Screen, true));
