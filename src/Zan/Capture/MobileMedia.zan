@@ -1,0 +1,209 @@
+using System;
+
+namespace Zan.Capture;
+
+// 移动端媒体相册与录音桥接（Android MediaStore/AudioRecord、iOS UIImageWriteToSavedPhotosAlbum、鸿蒙相册回调）。
+public class MobileMedia {
+#if ANDROID
+    private static readonly object jniLock = new object();
+    private static bool jniBound = false;
+    private static nint jvm = (nint)0;
+    private static nint activity = (nint)0;
+    private static nint cls = (nint)0;
+    private static nint scratch = (nint)0;
+    private static nint mRecAudio = (nint)0;
+    private static nint mSaveGallery = (nint)0;
+
+    private static nint JniFn(nint env, int idx) {
+        nint vt = Marshal.ReadIntPtr(env, 0);
+        return Marshal.ReadIntPtr(vt, idx * 8);
+    }
+
+    private static void JniClearEx(nint env) {
+        if (NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 15), env) != (nint)0) {
+            NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 17), env);
+        }
+    }
+
+    private static nint GetEnv() {
+        if (MobileMedia.jvm == (nint)0) { return (nint)0; }
+        if (MobileMedia.scratch == (nint)0) { MobileMedia.scratch = NativeMemory.Alloc(96); }
+        if (MobileMedia.scratch == (nint)0) { return (nint)0; }
+        nint vt = Marshal.ReadIntPtr(MobileMedia.jvm, 0);
+        nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+        Marshal.WriteIntPtr(MobileMedia.scratch, 0, (nint)0);
+        int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, MobileMedia.jvm, MobileMedia.scratch, 65542);
+        if (rc == 0) { return Marshal.ReadIntPtr(MobileMedia.scratch, 0); }
+        if (rc == -2) {
+            nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+            Marshal.WriteIntPtr(MobileMedia.scratch, 0, (nint)0);
+            if (NativeMemory.InvokeWithCC<int>("c", fnAttach, MobileMedia.jvm, MobileMedia.scratch, (nint)0) == 0) {
+                return Marshal.ReadIntPtr(MobileMedia.scratch, 0);
+            }
+        }
+        return (nint)0;
+    }
+
+    private static nint GetStaticMid(nint env, nint c, string name, string sig) {
+        nint pN = Marshal.StringToHGlobalUtf8(name);
+        nint pS = Marshal.StringToHGlobalUtf8(sig);
+        nint mid = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 113), env, c, pN, pS);
+        Marshal.FreeHGlobal(pN); Marshal.FreeHGlobal(pS);
+        MobileMedia.JniClearEx(env);
+        return mid;
+    }
+
+    private static nint MakeJString(nint env, string s) {
+        nint p = Marshal.StringToHGlobalUtf8(s != null ? s : "");
+        if (p == (nint)0) { return (nint)0; }
+        try { return NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 167), env, p); }
+        finally { Marshal.FreeHGlobal(p); }
+    }
+
+    private static string ReadJString(nint env, nint jstr) {
+        if (env == (nint)0 || jstr == (nint)0) { return ""; }
+        nint utf = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 169), env, jstr, (nint)0);
+        if (utf == (nint)0) { return ""; }
+        try {
+            string? s = Marshal.PtrToStringUtf8(utf);
+            return s != null ? s : "";
+        } finally {
+            NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 170), env, jstr, utf);
+        }
+    }
+
+    private static bool EnsureLoaded() {
+        lock (MobileMedia.jniLock) {
+            if (MobileMedia.jniBound) { return MobileMedia.cls != (nint)0; }
+            MobileMedia.jniBound = true;
+            nint selfLib = Interop.Load("libmain.so");
+            if (selfLib == (nint)0) { return false; }
+            nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+            if (fnCurApp == (nint)0) { return false; }
+            nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+            if (app == (nint)0) { return false; }
+            nint act = Marshal.ReadIntPtr(app, 24);
+            if (act == (nint)0) { return false; }
+            MobileMedia.jvm = Marshal.ReadIntPtr(act, 8);
+            MobileMedia.activity = Marshal.ReadIntPtr(act, 24);
+            if (MobileMedia.jvm == (nint)0 || MobileMedia.activity == (nint)0) { return false; }
+            nint env = MobileMedia.GetEnv();
+            if (env == (nint)0) { return false; }
+            if (NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 19), env, 24) != 0) { return false; }
+            try {
+                nint actCls = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 31), env, MobileMedia.activity);
+                nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+                nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+                nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 33), env, actCls, pGetCl, pGetClSig);
+                Marshal.FreeHGlobal(pGetCl); Marshal.FreeHGlobal(pGetClSig);
+                MobileMedia.JniClearEx(env);
+                if (mGetCl == (nint)0) { return false; }
+                nint loader = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 36), env, MobileMedia.activity, mGetCl, MobileMedia.scratch);
+                MobileMedia.JniClearEx(env);
+                if (loader == (nint)0) { return false; }
+                nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 31), env, loader);
+                nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+                nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+                nint mLoad = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 33), env, loaderCls, pLoad, pLoadSig);
+                Marshal.FreeHGlobal(pLoad); Marshal.FreeHGlobal(pLoadSig);
+                MobileMedia.JniClearEx(env);
+                if (mLoad == (nint)0) { return false; }
+                nint jClsName = MobileMedia.MakeJString(env, "dev.zan.app.ZanMobileExtras");
+                if (jClsName == (nint)0) { return false; }
+                Marshal.WriteIntPtr(MobileMedia.scratch, 16, jClsName);
+                nint localCls = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 36), env, loader, mLoad, MobileMedia.scratch + (nint)16);
+                MobileMedia.JniClearEx(env);
+                if (localCls == (nint)0) { return false; }
+                MobileMedia.mRecAudio = MobileMedia.GetStaticMid(env, localCls, "recordAudioPcm", "(Landroid/app/Activity;III)Ljava/lang/String;");
+                MobileMedia.mSaveGallery = MobileMedia.GetStaticMid(env, localCls, "saveImageToGallery", "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z");
+                MobileMedia.cls = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 21), env, localCls);
+                return MobileMedia.cls != (nint)0;
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 20), env, (nint)0);
+            }
+        }
+    }
+
+    internal static byte[] RecordAudioPcmAndroid(int durationMs, int sampleRate, int channels) {
+        if (!MobileMedia.EnsureLoaded() || MobileMedia.mRecAudio == (nint)0) { return new byte[0]; }
+        nint env = MobileMedia.GetEnv();
+        if (env == (nint)0) { return new byte[0]; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 19), env, 8) != 0) { return new byte[0]; }
+        string b64 = "";
+        try {
+            Marshal.WriteIntPtr(MobileMedia.scratch, 32, MobileMedia.activity);
+            Marshal.WriteInt32(MobileMedia.scratch, 40, durationMs);
+            Marshal.WriteInt32(MobileMedia.scratch, 44, 0);
+            Marshal.WriteInt32(MobileMedia.scratch, 48, sampleRate);
+            Marshal.WriteInt32(MobileMedia.scratch, 52, 0);
+            Marshal.WriteInt32(MobileMedia.scratch, 56, channels);
+            Marshal.WriteInt32(MobileMedia.scratch, 60, 0);
+            nint jstr = NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 116), env, MobileMedia.cls, MobileMedia.mRecAudio, MobileMedia.scratch + (nint)32);
+            MobileMedia.JniClearEx(env);
+            b64 = MobileMedia.ReadJString(env, jstr);
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 20), env, (nint)0);
+        }
+        if (b64.Length == 0) { return new byte[0]; }
+        try { return Convert.FromBase64String(b64); } catch (Exception) { return new byte[0]; }
+    }
+#elif OHOS
+    private static Func<string, string, bool>? ohosSaveGallery = null;
+    public static void RegisterOhosMediaHooks(Func<string, string, bool>? saveGalleryCb) {
+        MobileMedia.ohosSaveGallery = saveGalleryCb;
+    }
+#endif
+
+    // 将本地图片文件保存到系统相册。
+    public static bool SaveImageToGallery(string filePath, string displayName = "") {
+        if (filePath == null || filePath.Length == 0) { return false; }
+#if ANDROID
+        if (!MobileMedia.EnsureLoaded() || MobileMedia.mSaveGallery == (nint)0) { return false; }
+        nint env = MobileMedia.GetEnv();
+        if (env == (nint)0) { return false; }
+        if (NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 19), env, 8) != 0) { return false; }
+        try {
+            nint jPath = MobileMedia.MakeJString(env, filePath);
+            nint jName = MobileMedia.MakeJString(env, displayName != null ? displayName : "");
+            Marshal.WriteIntPtr(MobileMedia.scratch, 32, MobileMedia.activity);
+            Marshal.WriteIntPtr(MobileMedia.scratch, 40, jPath);
+            Marshal.WriteIntPtr(MobileMedia.scratch, 48, jName);
+            int rc = NativeMemory.InvokeWithCC<int>("c", MobileMedia.JniFn(env, 119), env, MobileMedia.cls, MobileMedia.mSaveGallery, MobileMedia.scratch + (nint)32);
+            MobileMedia.JniClearEx(env);
+            return rc != 0;
+        } finally {
+            NativeMemory.InvokeWithCC<nint>("c", MobileMedia.JniFn(env, 20), env, (nint)0);
+        }
+#elif IOS
+        nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
+        nint uikit = Interop.Load("/System/Library/Frameworks/UIKit.framework/UIKit");
+        if (objc == (nint)0 || uikit == (nint)0) { return false; }
+        nint fnCls = Interop.Symbol(objc, "objc_getClass");
+        nint fnSel = Interop.Symbol(objc, "sel_registerName");
+        nint fnSend = Interop.Symbol(objc, "objc_msgSend");
+        nint fnSave = Interop.Symbol(uikit, "UIImageWriteToSavedPhotosAlbum");
+        if (fnCls == (nint)0 || fnSel == (nint)0 || fnSend == (nint)0 || fnSave == (nint)0) { return false; }
+        nint pNsStr = Marshal.StringToHGlobalUtf8("NSString");
+        nint pImgCls = Marshal.StringToHGlobalUtf8("UIImage");
+        nint pUtf = Marshal.StringToHGlobalUtf8("stringWithUTF8String:");
+        nint pFile = Marshal.StringToHGlobalUtf8("imageWithContentsOfFile:");
+        nint pPath = Marshal.StringToHGlobalUtf8(filePath);
+        try {
+            nint nsStrCls = NativeMemory.InvokeWithCC<nint>("c", fnCls, pNsStr);
+            nint imgCls = NativeMemory.InvokeWithCC<nint>("c", fnCls, pImgCls);
+            nint nsPath = nsStrCls != (nint)0 ? NativeMemory.InvokeWithCC<nint>("c", fnSend, nsStrCls, NativeMemory.InvokeWithCC<nint>("c", fnSel, pUtf), pPath) : (nint)0;
+            nint img = (imgCls != (nint)0 && nsPath != (nint)0) ? NativeMemory.InvokeWithCC<nint>("c", fnSend, imgCls, NativeMemory.InvokeWithCC<nint>("c", fnSel, pFile), nsPath) : (nint)0;
+            if (img == (nint)0) { return false; }
+            NativeMemory.InvokeWithCC<int>("c", fnSave, img, (nint)0, (nint)0, (nint)0);
+            return true;
+        } finally {
+            Marshal.FreeHGlobal(pPath); Marshal.FreeHGlobal(pFile); Marshal.FreeHGlobal(pUtf); Marshal.FreeHGlobal(pImgCls); Marshal.FreeHGlobal(pNsStr);
+        }
+#elif OHOS
+        Func<string, string, bool>? cb = MobileMedia.ohosSaveGallery;
+        return cb != null && cb(filePath, displayName != null ? displayName : "");
+#else
+        return false;
+#endif
+    }
+}

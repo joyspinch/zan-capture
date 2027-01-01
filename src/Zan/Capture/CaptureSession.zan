@@ -30,6 +30,12 @@ public class CaptureSession {
             if (this.simulated) { return "Mock.Capture"; }
 #if MACOS
             return "macOS.CoreGraphics.AVFoundation";
+#elif IOS
+            return "iOS.AVFoundation";
+#elif ANDROID
+            return "Android.Camera2.AudioRecord";
+#elif OHOS
+            return "HarmonyOS.CameraKit";
 #elif LINUX && !ANDROID && !OHOS
             return "Linux.V4L2.ALSA";
 #elif WINDOWS
@@ -99,8 +105,17 @@ public class CaptureSession {
         } else {
             list.Add(new CaptureDeviceInfo("screen:main", "Main Display", CaptureDeviceKind.Screen, true));
         }
-        CaptureSession.MacAppendAvDevices(list, "vide", CaptureDeviceKind.Camera);
-        CaptureSession.MacAppendAvDevices(list, "soun", CaptureDeviceKind.Microphone);
+        CaptureSession.AppleAppendAvDevices(list, "vide", CaptureDeviceKind.Camera);
+        CaptureSession.AppleAppendAvDevices(list, "soun", CaptureDeviceKind.Microphone);
+#elif IOS
+        CaptureSession.AppleAppendAvDevices(list, "vide", CaptureDeviceKind.Camera);
+        CaptureSession.AppleAppendAvDevices(list, "soun", CaptureDeviceKind.Microphone);
+#elif ANDROID
+        CaptureSession.AndroidAppendDevices(list);
+#elif OHOS
+        list.Add(new CaptureDeviceInfo("cam:back", "Back Camera", CaptureDeviceKind.Camera, true));
+        list.Add(new CaptureDeviceInfo("cam:front", "Front Camera", CaptureDeviceKind.Camera, false));
+        list.Add(new CaptureDeviceInfo("mic:default", "Built-in Microphone", CaptureDeviceKind.Microphone, true));
 #elif LINUX && !ANDROID && !OHOS
         list.Add(new CaptureDeviceInfo("screen:0", "Primary Screen", CaptureDeviceKind.Screen, true));
         try {
@@ -187,7 +202,14 @@ public class CaptureSession {
             }
             return new AudioBuffer(sr, ch, 16, pcm);
         }
+#if ANDROID
+        int asr = sampleRate > 0 ? sampleRate : 16000;
+        int ach = channels >= 2 ? 2 : 1;
+        byte[] recorded = MobileMedia.RecordAudioPcmAndroid(durationMs, asr, ach);
+        return new AudioBuffer(asr, ach, 16, recorded);
+#else
         return new AudioBuffer(sampleRate, channels, 16, new byte[0]);
+#endif
     }
 
     public async AudioBuffer RecordAudioAsync(int durationMs = 1000, int sampleRate = 16000, int channels = 1, string microphoneId = "") {
@@ -208,8 +230,8 @@ public class CaptureSession {
 #endif
     }
 
-#if MACOS
-    private static void MacAppendAvDevices(List<CaptureDeviceInfo> list, string mediaFourCc, CaptureDeviceKind kind) {
+#if MACOS || IOS
+    private static void AppleAppendAvDevices(List<CaptureDeviceInfo> list, string mediaFourCc, CaptureDeviceKind kind) {
         nint objc = Interop.Load("/usr/lib/libobjc.A.dylib");
         nint fnd = Interop.Load("/System/Library/Frameworks/Foundation.framework/Foundation");
         nint avf = Interop.Load("/System/Library/Frameworks/AVFoundation.framework/AVFoundation");
@@ -287,6 +309,102 @@ public class CaptureSession {
         if (utf8 == (nint)0) { return ""; }
         return Marshal.PtrToStringUtf8(utf8) ?? "";
     }
+#endif
+
+#if ANDROID
+    private static void AndroidAppendDevices(List<CaptureDeviceInfo> list) {
+        string rows = CaptureSession.AndroidQueryCaptureDevices();
+        if (rows.Length == 0) {
+            list.Add(new CaptureDeviceInfo("cam:0", "Back Camera", CaptureDeviceKind.Camera, true));
+            list.Add(new CaptureDeviceInfo("mic:default", "Built-in Microphone", CaptureDeviceKind.Microphone, true));
+            return;
+        }
+        bool firstCam = true;
+        bool firstMic = true;
+        List<string> lines = rows.Split("\n");
+        for (int i = 0; i < lines.Count; i = i + 1) {
+            string line = lines[i].Trim();
+            if (line.Length == 0) { continue; }
+            List<string> cols = line.Split("\t");
+            if (cols.Count < 3) { continue; }
+            CaptureDeviceKind kind = cols[2] == "1" ? CaptureDeviceKind.Microphone : CaptureDeviceKind.Camera;
+            bool isDef = kind == CaptureDeviceKind.Camera ? firstCam : firstMic;
+            if (kind == CaptureDeviceKind.Camera) { firstCam = false; }
+            else { firstMic = false; }
+            list.Add(new CaptureDeviceInfo(cols[0], cols[1], kind, isDef));
+        }
+    }
+
+    private static string AndroidQueryCaptureDevices() {
+        nint selfLib = Interop.Load("libmain.so");
+        if (selfLib == (nint)0) { return ""; }
+        nint fnCurApp = Interop.Symbol(selfLib, "zan_android_current_app");
+        if (fnCurApp == (nint)0) { return ""; }
+        nint app = NativeMemory.InvokeWithCC<nint>("c", fnCurApp);
+        if (app == (nint)0) { return ""; }
+        nint act = Marshal.ReadIntPtr(app, 24);
+        if (act == (nint)0) { return ""; }
+        nint jvm = Marshal.ReadIntPtr(act, 8);
+        nint activity = Marshal.ReadIntPtr(act, 24);
+        if (jvm == (nint)0 || activity == (nint)0) { return ""; }
+        nint scratch = NativeMemory.Alloc(96);
+        if (scratch == (nint)0) { return ""; }
+        try {
+            nint vt = Marshal.ReadIntPtr(jvm, 0);
+            nint fnGetEnv = Marshal.ReadIntPtr(vt, 48);
+            Marshal.WriteIntPtr(scratch, 0, (nint)0);
+            int rc = NativeMemory.InvokeWithCC<int>("c", fnGetEnv, jvm, scratch, 65542);
+            if (rc == -2) {
+                nint fnAttach = Marshal.ReadIntPtr(vt, 32);
+                rc = NativeMemory.InvokeWithCC<int>("c", fnAttach, jvm, scratch, (nint)0);
+            }
+            nint env = rc == 0 ? Marshal.ReadIntPtr(scratch, 0) : (nint)0;
+            if (env == (nint)0) { return ""; }
+            nint evt = Marshal.ReadIntPtr(env, 0);
+            if (NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(evt, 19 * 8), env, 16) != 0) { return ""; }
+            try {
+                nint actCls = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 31 * 8), env, activity);
+                nint pGetCl = Marshal.StringToHGlobalUtf8("getClassLoader");
+                nint pGetClSig = Marshal.StringToHGlobalUtf8("()Ljava/lang/ClassLoader;");
+                nint mGetCl = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 33 * 8), env, actCls, pGetCl, pGetClSig);
+                Marshal.FreeHGlobal(pGetCl); Marshal.FreeHGlobal(pGetClSig);
+                if (mGetCl == (nint)0) { return ""; }
+                nint loader = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 36 * 8), env, activity, mGetCl, scratch);
+                if (loader == (nint)0) { return ""; }
+                nint loaderCls = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 31 * 8), env, loader);
+                nint pLoad = Marshal.StringToHGlobalUtf8("loadClass");
+                nint pLoadSig = Marshal.StringToHGlobalUtf8("(Ljava/lang/String;)Ljava/lang/Class;");
+                nint mLoad = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 33 * 8), env, loaderCls, pLoad, pLoadSig);
+                Marshal.FreeHGlobal(pLoad); Marshal.FreeHGlobal(pLoadSig);
+                nint pCls = Marshal.StringToHGlobalUtf8("dev.zan.app.ZanHardware");
+                nint jCls = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 167 * 8), env, pCls);
+                Marshal.FreeHGlobal(pCls);
+                if (mLoad == (nint)0 || jCls == (nint)0) { return ""; }
+                Marshal.WriteIntPtr(scratch, 16, jCls);
+                nint hwCls = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 36 * 8), env, loader, mLoad, scratch + (nint)16);
+                if (hwCls == (nint)0) { return ""; }
+                nint pFn = Marshal.StringToHGlobalUtf8("listCaptureDevices");
+                nint pSig = Marshal.StringToHGlobalUtf8("(Landroid/app/Activity;)Ljava/lang/String;");
+                nint mid = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 113 * 8), env, hwCls, pFn, pSig);
+                Marshal.FreeHGlobal(pFn); Marshal.FreeHGlobal(pSig);
+                if (mid == (nint)0) { return ""; }
+                Marshal.WriteIntPtr(scratch, 32, activity);
+                nint jstr = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 116 * 8), env, hwCls, mid, scratch + (nint)32);
+                if (jstr == (nint)0) { return ""; }
+                nint utf = NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 169 * 8), env, jstr, (nint)0);
+                if (utf == (nint)0) { return ""; }
+                try { return Marshal.PtrToStringUtf8(utf) ?? ""; }
+                finally { NativeMemory.InvokeWithCC<int>("c", Marshal.ReadIntPtr(evt, 170 * 8), env, jstr, utf); }
+            } finally {
+                NativeMemory.InvokeWithCC<nint>("c", Marshal.ReadIntPtr(evt, 20 * 8), env, (nint)0);
+            }
+        } finally {
+            NativeMemory.Free(scratch);
+        }
+    }
+#endif
+
+#if MACOS
 
     private static VideoFrame MacCaptureScreen(string screenId, CaptureSession self) {
         nint cg = Interop.Load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
