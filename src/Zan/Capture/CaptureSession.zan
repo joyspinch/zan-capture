@@ -125,7 +125,7 @@ public class CaptureSession {
                     list.Add(new CaptureDeviceInfo(files[i], "V4L2 Camera " + files[i], CaptureDeviceKind.Camera, list.Count == 1));
                 }
             }
-        } catch { /* best-effort */ }
+        } catch (Exception catchEx) { Console.ErrorWriteLine("[CaptureSession] " + catchEx.Message); }
 #elif WINDOWS
         int w = 0;
         int h = 0;
@@ -168,6 +168,8 @@ public class CaptureSession {
         return CaptureSession.MacCaptureScreen(screenId, this);
 #elif WINDOWS
         return CaptureSession.WinCaptureScreen();
+#elif LINUX && !ANDROID && !OHOS
+        return CaptureSession.LinuxCaptureScreen();
 #else
         return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
 #endif
@@ -225,6 +227,35 @@ public class CaptureSession {
         args.Add("png");
         args.Add(outputPath);
         return Process.RunSafe("/usr/sbin/screencapture", args, 5000) == 0;
+#elif WINDOWS
+        string escaped = outputPath.Replace("'", "''");
+        string ps = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            + "$b = [System.Windows.Forms.SystemInformation]::VirtualScreen; "
+            + "$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height); "
+            + "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+            + "$g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size); "
+            + "$bmp.Save('" + escaped + "', [System.Drawing.Imaging.ImageFormat]::Png); "
+            + "$g.Dispose(); $bmp.Dispose()";
+        List<string> args = new List<string>();
+        args.Add("-NoProfile");
+        args.Add("-NonInteractive");
+        args.Add("-Command");
+        args.Add(ps);
+        return Process.RunSafe("powershell", args, 10000) == 0 && File.Exists(outputPath);
+#elif LINUX && !ANDROID && !OHOS
+        string script = "out=\"$1\"; "
+            + "if [ -n \"$WAYLAND_DISPLAY\" ] && command -v grim >/dev/null 2>&1; then grim \"$out\" && exit 0; fi; "
+            + "if command -v import >/dev/null 2>&1; then import -window root \"$out\" && exit 0; fi; "
+            + "if command -v scrot >/dev/null 2>&1; then scrot \"$out\" && exit 0; fi; "
+            + "if command -v gnome-screenshot >/dev/null 2>&1; then gnome-screenshot -f \"$out\" && exit 0; fi; "
+            + "if command -v spectacle >/dev/null 2>&1; then spectacle -b -n -o \"$out\" && exit 0; fi; "
+            + "exit 1";
+        List<string> args = new List<string>();
+        args.Add("-c");
+        args.Add(script);
+        args.Add("zan-capture");
+        args.Add(outputPath);
+        return Process.RunSafe("/bin/sh", args, 10000) == 0 && File.Exists(outputPath);
 #else
         return false;
 #endif
@@ -602,6 +633,67 @@ public class CaptureSession {
             if (bmp != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDelObj, bmp); }
             if (memDc != (nint)0) { NativeMemory.InvokeWithCC<int>("c", fnDelDc, memDc); }
             NativeMemory.InvokeWithCC<int>("c", fnRelDc, (nint)0, screenDc);
+        }
+    }
+#endif
+
+#if LINUX && !ANDROID && !OHOS
+    private static VideoFrame LinuxCaptureScreen() {
+        nint x11 = Interop.Load("libX11.so.6");
+        if (x11 == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint fnOpen = Interop.Symbol(x11, "XOpenDisplay");
+        nint fnClose = Interop.Symbol(x11, "XCloseDisplay");
+        nint fnDefScr = Interop.Symbol(x11, "XDefaultScreen");
+        nint fnRoot = Interop.Symbol(x11, "XRootWindow");
+        nint fnW = Interop.Symbol(x11, "XDisplayWidth");
+        nint fnH = Interop.Symbol(x11, "XDisplayHeight");
+        nint fnGetImg = Interop.Symbol(x11, "XGetImage");
+        nint fnDestroyImg = Interop.Symbol(x11, "XDestroyImage");
+        if (fnOpen == (nint)0 || fnClose == (nint)0 || fnDefScr == (nint)0 || fnRoot == (nint)0
+            || fnW == (nint)0 || fnH == (nint)0 || fnGetImg == (nint)0) {
+            return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+        }
+        nint dpy = NativeMemory.InvokeWithCC<nint>("c", fnOpen, (nint)0);
+        if (dpy == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+        nint img = (nint)0;
+        try {
+            int scr = NativeMemory.InvokeWithCC<int>("c", fnDefScr, dpy);
+            nint root = NativeMemory.InvokeWithCC<nint>("c", fnRoot, dpy, scr);
+            int w = NativeMemory.InvokeWithCC<int>("c", fnW, dpy, scr);
+            int h = NativeMemory.InvokeWithCC<int>("c", fnH, dpy, scr);
+            if (w <= 0 || h <= 0 || (long)w * (long)h > 67108864L) {
+                return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+            }
+            img = NativeMemory.InvokeWithCC<nint>("c", fnGetImg, dpy, root, 0, 0, (uint)w, (uint)h, -1L, 2);
+            if (img == (nint)0) { return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]); }
+            nint data = Marshal.ReadIntPtr(img, 16);
+            int bytesPerLine = Marshal.ReadInt32(img, 44);
+            int bpp = Marshal.ReadInt32(img, 48);
+            if (data == (nint)0 || bytesPerLine < w * 4 || bpp != 32) {
+                return new VideoFrame(0, 0, PixelFormat.Rgba8, new byte[0]);
+            }
+            byte[] rgba = new byte[w * h * 4];
+            for (int y = 0; y < h; y = y + 1) {
+                nint row = data + (nint)(y * bytesPerLine);
+                int dstRow = y * w * 4;
+                for (int x = 0; x < w; x = x + 1) {
+                    int s = x * 4;
+                    int d = dstRow + s;
+                    byte b = Marshal.ReadByte(row, s);
+                    byte g = Marshal.ReadByte(row, s + 1);
+                    byte r = Marshal.ReadByte(row, s + 2);
+                    rgba[d] = r;
+                    rgba[d + 1] = g;
+                    rgba[d + 2] = b;
+                    rgba[d + 3] = (byte)255;
+                }
+            }
+            return new VideoFrame(w, h, PixelFormat.Rgba8, rgba);
+        } finally {
+            if (img != (nint)0 && fnDestroyImg != (nint)0) {
+                NativeMemory.InvokeWithCC<int>("c", fnDestroyImg, img);
+            }
+            NativeMemory.InvokeWithCC<int>("c", fnClose, dpy);
         }
     }
 #endif
